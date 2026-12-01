@@ -51,7 +51,7 @@ def select_ings(df: pd.DataFrame, core: Optional[List[str]] = None, corr_thr: fl
     return _ings_from_correlations(cor, corr_thr)
 
 
-def regress_out_confounder(df: pd.DataFrame, ings: List[str], k: float = 2.0, input_is_log: bool = False) -> pd.DataFrame:
+def attenuate_dominant_signal(df: pd.DataFrame, ings: List[str], k: float = 2.0, input_is_log: bool = False) -> pd.DataFrame:
     """Steps 0, 2-4. Returns the corrected log-scale matrix with df's index (duplicates allowed) and columns."""
     if k < 0:
         raise ValueError(f"k must be >= 0, got {k}")

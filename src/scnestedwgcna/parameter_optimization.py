@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pandas as pd
 import networkx as nx
@@ -7,16 +9,18 @@ from sklearn.manifold import trustworthiness
 from sklearn.metrics import adjusted_mutual_info_score, adjusted_rand_score
 
 
-from src.utils import (
-    get_adjacency,
-    symmetrize,
+from scnestedwgcna.utils import _banner
+from scnestedwgcna.graph import get_adjacency, symmetrize
+from scnestedwgcna.clustering import (
     get_cgms,
     get_clust_hierarchy,
     _embed_dissim,
     recondense_labels,
+    recondense_soft_labels,
     _union_of_fine,
+    _kme_test,
 )
-from src.confounder_regression import _ings_correlations, _ings_from_correlations
+from scnestedwgcna.dominant_signal_attenuation import _ings_correlations, _ings_from_correlations
 from itertools import combinations
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -79,7 +83,7 @@ def precompute_knowledge_edges(expr_df: pd.DataFrame, gene_network: pd.DataFrame
 
     Same edge filtering/dedup as the `gene_network` path there. Returns
     `(ei, ej, n_edges, n_genes)`: deduplicated non-self edges as column positions
-    (ei < ej), the edge-set size INCLUDING self-pairs (a, a), and the gene count.
+    (ei < ej), their number, and the gene count.
     Returns None if the columns are not unique (use the uncached path).
     """
     cols = expr_df.columns
@@ -89,12 +93,19 @@ def precompute_knowledge_edges(expr_df: pd.DataFrame, gene_network: pd.DataFrame
     edges = {
         (min(pos[a], pos[b]), max(pos[a], pos[b]))
         for a, b in zip(gene_network.iloc[:, 0], gene_network.iloc[:, 1])
-        if a in pos and b in pos
+        if a in pos and b in pos and a != b
     }
-    n_edges = len(edges)
-    edges = [e for e in edges if e[0] != e[1]]
-    arr = np.array(edges, dtype=np.int64).reshape(-1, 2)
-    return arr[:, 0], arr[:, 1], n_edges, len(cols)
+    arr = np.array(list(edges), dtype=np.int64).reshape(-1, 2)
+    return arr[:, 0], arr[:, 1], len(edges), len(cols)
+
+
+def _mcc(a: int, b: int, c: int, d: int) -> float:
+    """Matthews correlation over gene pairs (a = co-clustered and known, d = neither).
+    -1.0 if the clustering groups no pair or every pair; else 0.0 if the knowledge does."""
+    if a + b == 0 or c + d == 0:  # 0.0 would let an empty clustering beat below-chance ones
+        return -1.0
+    margins = (a + b) * (a + c) * (d + b) * (d + c)
+    return (a * d - b * c) / math.sqrt(margins) if margins else 0.0
 
 
 def _knowledge_score_cached(clusters: np.ndarray, cache: _KnowledgeCache) -> float:
@@ -111,15 +122,15 @@ def _knowledge_score_cached(clusters: np.ndarray, cache: _KnowledgeCache) -> flo
     cp_nkp = n_coexp - cp_kp
     ncp_kp = n_edges - cp_kp
     ncp_nkp = n_genes * (n_genes - 1) // 2 - n_coexp - ncp_kp
-    if cp_nkp == 0 or ncp_kp == 0:
-        return 0.0
-    return (cp_kp * ncp_nkp) / (cp_nkp * ncp_kp)
+    return _mcc(cp_kp, cp_nkp, ncp_kp, ncp_nkp)
 
 
 def compute_knowledge_score(
     expr_df: pd.DataFrame, clusters: np.ndarray, gene_network: Optional[pd.DataFrame] = None, gene_pathway_dict: Optional[Dict[str, Set[str]]] = None, knowledge_cache: Optional[_KnowledgeCache] = None
 ) -> float:
-    """Odds ratio of co-expressed vs. known gene pairs (0.0 if undefined).
+    """Matthews correlation, over all gene pairs, between "co-clustered" and "known"
+    (in [-1, 1]). -1.0 if no gene pair or every pair is co-clustered; otherwise
+    0.0 if no pair or every pair is known.
 
     `knowledge_cache` (optional, from `precompute_knowledge_edges(expr_df,
     gene_network)`) speeds up repeated calls on the same genes; it gives the
@@ -139,14 +150,15 @@ def compute_knowledge_score(
         G_knowledge = build_knowledge_graph(
             gene_lst, gene_pathway_dict=gene_pathway_dict
         )
-        knowledge_edges = set(G_knowledge.edges())
+        # sorted like the co-clustered pairs; edges() order follows the dict key order
+        knowledge_edges = {tuple(sorted(pair)) for pair in G_knowledge.edges()}
     elif gene_pathway_dict is None and gene_network is not None:
         gene_set = set(gene_lst)
         # first two columns by position (target, regulator)
         knowledge_edges = {
             tuple(sorted(pair))
             for pair in zip(gene_network.iloc[:, 0], gene_network.iloc[:, 1])
-            if pair[0] in gene_set and pair[1] in gene_set
+            if pair[0] in gene_set and pair[1] in gene_set and pair[0] != pair[1]
         }
     else:
         raise ValueError("Either gene network or gene pathways must be provided.")
@@ -174,12 +186,7 @@ def compute_knowledge_score(
     ncp_kp = len(knowledge_edges) - cp_kp
     ncp_nkp = total_pairs - len(coexp_pairs) - ncp_kp
 
-    if cp_nkp == 0 or ncp_kp == 0:
-        return 0.0
-
-    knowledge_score = (cp_kp * ncp_nkp) / (cp_nkp * ncp_kp)
-
-    return knowledge_score
+    return _mcc(cp_kp, cp_nkp, ncp_kp, ncp_nkp)
 
 
 def optimize_umap_params(
@@ -190,11 +197,13 @@ def optimize_umap_params(
     n_startup_trials: int = 4,
     n_warmup_steps: int = 6,
     reduction_factor: int = 2,
+    random_state: int = 42,
 ) -> dict:
     """
     Optuna search over the embedding parameters (n_neighbors/n_components/
     min_dist); each combination needs its own UMAP fit, so unlike
     min_cluster_size/min_samples it is not swept by re-condensing.
+    `random_state` seeds the Optuna sampler and shifts the per-trial UMAP seeds.
     """
 
     def objective(trial: optuna.Trial, expr_df: pd.DataFrame) -> float:
@@ -218,7 +227,8 @@ def optimize_umap_params(
         for i in range(5):
             dissim, embedding, modules, _module_counts, clusterer = get_cgms(
                 expr_df,
-                random_state=trial.number * 5 + i,
+                # offset from the default 42, so the default keeps seeds 5*trial + i
+                random_state=(random_state - 42 + trial.number * 5 + i) % 2**32,
                 **params,
             )
 
@@ -285,7 +295,7 @@ def optimize_umap_params(
 
     sampler = optuna.samplers.TPESampler(
         n_startup_trials=n_startup_trials,
-        seed=42,
+        seed=random_state,
     )
 
     pruner = optuna.pruners.HyperbandPruner(
@@ -342,6 +352,8 @@ def optimize_cgm_clustering_params(
     gene_network: Optional[pd.DataFrame] = None,
     gene_pathway_dict: Optional[Dict[str, Set[str]]] = None,
     hdbscan_n_jobs: int = -1,
+    random_state: int = 42,
+    noise_method: str = "none",
 ) -> dict:
     """
     CGM parameter search: cheap re-condensing sweep.
@@ -356,14 +368,18 @@ def optimize_cgm_clustering_params(
     `min_clust_size_lst`, if not supplied, defaults to gene-count-relative
     fractions (3/5/7/10% of the genes, at least 5).
 
+    Each re-condensed cut is labelled as `get_cgms()` labels the output for the
+    same `noise_method`: soft argmax for every gene (`"none"`), or hard HDBSCAN
+    labels with `-1` as noise (`"hdbscan"`).
+
     Only `knowledge_score` is supported: DBCV (`relative_validity_`) is tied
     to a specific HDBSCAN `.fit()` call and is not recomputable for a
     re-condensed labeling without a fresh fit.
     """
-    # TODO: this scores HDBSCAN-native labels (-1 ignored), while with
-    # cgm_noise_filter == "none" the CGM output assigns every
-    # gene by soft argmax, so the optimized and the output labelings differ.
+    if noise_method not in ("none", "hdbscan"):
+        raise ValueError(f"noise_method must be 'none' or 'hdbscan', got {noise_method!r}")
     _check_knowledge_args(gene_network, gene_pathway_dict)
+    recondense = recondense_soft_labels if noise_method == "none" else recondense_labels
 
     if min_clust_size_lst is None:
         min_clust_size_lst = _sizes_from_fracs(
@@ -384,8 +400,7 @@ def optimize_cgm_clustering_params(
     )
 
     # The embedding does not depend on min_samples: fit once for the sweep
-    # (random_state 42 = get_clust_hierarchy's default).
-    _, embedding = _embed_dissim(expr_df, n_neighbors, min_dist, n_components, 42)
+    _, embedding = _embed_dissim(expr_df, n_neighbors, min_dist, n_components, random_state)
 
     for min_samples in min_samples_lst:
         clusterer = get_clust_hierarchy(
@@ -399,7 +414,7 @@ def optimize_cgm_clustering_params(
             embedding=embedding,
         )
         for min_clust_size in min_clust_size_lst:
-            labels = recondense_labels(clusterer, min_cluster_size=min_clust_size)
+            labels = recondense(clusterer, min_cluster_size=min_clust_size)
 
             knowledge = compute_knowledge_score(
                 expr_df,
@@ -441,6 +456,11 @@ def optimize_fgm_clustering_params(
     gene_network: Optional[pd.DataFrame] = None,
     gene_pathway_dict: Optional[Dict[str, Set[str]]] = None,
     hdbscan_n_jobs: int = -1,
+    random_state: int = 42,
+    noise_method: str = "kme",
+    kme_fdr: float = 0.05,
+    kme_min: float = 0.3,
+    raw_expr_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[dict, float]:
     """
     FGM parameter search: cheap re-condensing sweep, jointly over
@@ -454,22 +474,28 @@ def optimize_fgm_clustering_params(
     the coarse "merge" cut) are swept via cheap `recondense_labels()` calls
     against that one tree.
 
-    Scoring uses the *merged* labeling (the coarse cut mapped onto the fine
-    clusters by `_union_of_fine`, as in `get_fgms_from_cgm`), not the fine one: the merged
-    labeling is what `run_nested_wgcna.py`'s `extract_and_save_fgms()`
-    actually writes to the output GMT files, so parameter selection optimizes
-    what is produced.
+    Scoring uses the *merged* labeling that `get_fgms_from_cgm()` outputs for the
+    same `noise_method`: the coarse cut mapped onto the fine clusters by
+    `_union_of_fine`, with hard HDBSCAN labels (`"hdbscan"`), or with soft
+    labels followed by the kME noise test (`"kme"`, `kme_fdr` / `kme_min`).
+    The kME test runs on `raw_expr_df`, the unattenuated expression of the same
+    genes (default `expr_df`), while clustering uses `expr_df`.
 
     Returns `(best_params, best_score)` — the score is returned (unlike
     `optimize_cgm_clustering_params`) because `get_fgms_from_cgm()` calls
     this once per shortlisted `(corr_thr[, k])` candidate (see
-    `select_confounder_params()`) and needs to compare scores *across*
+    `select_attenuation_params()`) and needs to compare scores *across*
     candidates, not just pick the best params within one.
     """
-    # TODO: this scores the hard HDBSCAN labels merged by `_union_of_fine`, which
-    # is exactly the output with noise_method="hdbscan"; with "kme" the output
-    # labels are soft-assigned plus the kME noise step, so they differ.
+    if noise_method not in ("hdbscan", "kme"):
+        raise ValueError(f"noise_method must be 'hdbscan' or 'kme', got {noise_method!r}")
     _check_knowledge_args(gene_network, gene_pathway_dict)
+    if raw_expr_df is None:
+        raw_expr_df = expr_df
+    elif not raw_expr_df.columns.equals(expr_df.columns):
+        raise ValueError("raw_expr_df must have the same genes, in the same order, as expr_df")
+    recondense = recondense_soft_labels if noise_method == "kme" else recondense_labels
+    kme_calls = {}  # (fine labels, tested genes) -> kME noise mask; repeats across the grid
 
     n_neighbors = best_umap_params["n_neighbors"] // 2 + 1
     n_components = best_umap_params["n_components"]
@@ -485,8 +511,7 @@ def optimize_fgm_clustering_params(
     )
 
     # The embedding does not depend on min_samples: fit once for the sweep
-    # (random_state 42 = get_clust_hierarchy's default).
-    _, embedding = _embed_dissim(expr_df, n_neighbors, min_dist, n_components, 42)
+    _, embedding = _embed_dissim(expr_df, n_neighbors, min_dist, n_components, random_state)
 
     for min_samples in min_samples_lst:
         clusterer = get_clust_hierarchy(
@@ -500,7 +525,7 @@ def optimize_fgm_clustering_params(
             embedding=embedding,
         )
         for min_clust_size in min_clust_size_lst:
-            fine_labels = recondense_labels(clusterer, min_cluster_size=min_clust_size)
+            fine_labels = recondense(clusterer, min_cluster_size=min_clust_size)
             for multiplier in merge_size_multiplier_lst:
                 coarse_size = max(
                     min_clust_size + 1, round(min_clust_size * multiplier)
@@ -508,8 +533,15 @@ def optimize_fgm_clustering_params(
                 # same merge as get_fgms_from_cgm: the coarse cut only votes
                 merged_labels = _union_of_fine(
                     fine_labels,
-                    recondense_labels(clusterer, min_cluster_size=coarse_size),
+                    recondense(clusterer, min_cluster_size=coarse_size),
                 )
+                if noise_method == "kme":
+                    key = (fine_labels.tobytes(), (merged_labels != -1).tobytes())
+                    if key not in kme_calls:
+                        kme_calls[key] = _kme_test(
+                            raw_expr_df, fine_labels, merged_labels, kme_fdr, kme_min
+                        ).is_noise.to_numpy()
+                    merged_labels[kme_calls[key]] = -1
 
                 knowledge = compute_knowledge_score(
                     expr_df,
@@ -545,7 +577,7 @@ def optimize_fgm_clustering_params(
     return best_params, best_score
 
 
-def select_confounder_params(
+def select_attenuation_params(
     module_expr_df: pd.DataFrame,
     core: Optional[List[str]] = None,
     corr_thr_lst: List[float] = [0.95, 0.9, 0.85, 0.8, 0.75],
@@ -557,8 +589,8 @@ def select_confounder_params(
     input_is_log: bool = False,
 ) -> List[Dict]:
     """
-    Tier 1 of the (corr_thr[, k]) selection for the confounder regression
-    (`src/confounder_regression.py`): INGS thresholded per `corr_thr` from one
+    Tier 1 of the (corr_thr[, k]) selection for dominant-signal attenuation
+    (`src/dominant_signal_attenuation.py`): INGS thresholded per `corr_thr` from one
     eigengene correlation pass (see `select_ings()`), then bootstrap stability of that INGS set. The caller (`get_fgms_from_cgm()`)
     is responsible for Tier 2 (scoring the shortlist by `knowledge_score`).
 
@@ -605,7 +637,7 @@ def select_confounder_params(
         )
 
     if not candidates:
-        print("Confounder Tier 1: no valid corr_thr candidates found.")
+        print("Attenuation Tier 1: no valid corr_thr candidates found.")
         return []
 
     # Every candidate sees the same resamples (same seed), so correlate each once.
@@ -629,7 +661,7 @@ def select_confounder_params(
     candidates.sort(key=lambda c: (-c["stability"], -c["corr_thr"]))
     shortlist = candidates[:final_top_k]
 
-    print("\n----- Confounder Tier 1 shortlist (bootstrap stability) -----")
+    print("\n----- Attenuation Tier 1 shortlist (bootstrap stability) -----")
     for c in shortlist:
         print(
             f"corr_thr={c['corr_thr']}, n_INGS={c['n_ings']}, "
@@ -638,3 +670,77 @@ def select_confounder_params(
     print()
 
     return shortlist
+
+
+def get_umap_params(
+    expr_df: pd.DataFrame,
+    optimize_umap: bool,
+    min_clust_size_umap: int,
+    min_samples_umap: int,
+    n_trials_umap: int,
+    provided_umap_params: Optional[Dict] = None,
+    random_state: int = 42,
+) -> Dict:
+    """Optimize the UMAP parameters or validate the provided ones."""
+    _banner("UMAP Parameter Configuration")
+
+    if optimize_umap:
+        print("Optimizing UMAP parameters...")
+        best_params = optimize_umap_params(
+            expr_df,
+            min_clust_size=min_clust_size_umap,
+            min_samples=min_samples_umap,
+            n_trials=n_trials_umap,
+            random_state=random_state,
+        )
+        print("\nOptimized UMAP parameters found:")
+    else:
+        print("Using provided UMAP parameters:")
+        best_params = provided_umap_params
+
+    for param, value in best_params.items():
+        print(f"  {param}: {value}")
+
+    return best_params
+
+
+def get_cgm_params(
+    expr_df: pd.DataFrame,
+    best_umap_params: Dict,
+    optimize_cgm: bool,
+    cgm_min_clust_frac_lst: List[float],
+    gene_network: Optional[pd.DataFrame],
+    provided_cgm_params: Optional[Dict] = None,
+    random_state: int = 42,
+    noise_method: str = "none",
+) -> Dict:
+    """
+    CGM parameters via the cheap re-condensing sweep in
+    `optimize_cgm_clustering_params` (knowledge_score only), with
+    min_cluster_size expressed as fractions of total gene count rather than
+    a fixed absolute grid.
+    """
+    _banner("CGM Parameter Configuration")
+
+    if optimize_cgm:
+        print("Optimizing CGM parameters (knowledge_score, cheap re-condensing sweep)...")
+        min_clust_size_lst = _sizes_from_fracs(
+            cgm_min_clust_frac_lst, expr_df.shape[1], 5
+        )
+        best_params = optimize_cgm_clustering_params(
+            expr_df,
+            best_umap_params=best_umap_params,
+            gene_network=gene_network,
+            min_clust_size_lst=min_clust_size_lst,
+            random_state=random_state,
+            noise_method=noise_method,
+        )
+        print("\nOptimized CGM parameters found:")
+    else:
+        print("Using provided CGM parameters:")
+        best_params = provided_cgm_params
+
+    for param, value in best_params.items():
+        print(f"  {param}: {value}")
+
+    return best_params

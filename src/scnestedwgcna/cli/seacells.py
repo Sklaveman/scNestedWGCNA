@@ -1,3 +1,5 @@
+from __future__ import annotations  # keeps `ad.AnnData` annotations lazy
+
 import warnings
 import argparse
 
@@ -5,16 +7,16 @@ warnings.filterwarnings(
     "ignore", message="pkg_resources is deprecated", category=UserWarning
 )
 
-import anndata as ad
 import numpy as np
 import pandas as pd
-import scanpy as sc
 import scipy.sparse as sp
 from contextlib import contextmanager
-import SEACells
 from typing import Iterable, Iterator, List, Optional, Tuple, Type
 
-from src.normalization import normalize_seacells_adata, write_normalization_outputs
+# anndata, scanpy and SEACells are imported inside the functions that need them,
+# so `scnestedwgcna-seacells --help` works outside the (separate) SEACells env.
+
+from scnestedwgcna.normalization import normalize_seacells_adata, write_normalization_outputs
 
 
 def str2bool(value: str) -> bool:
@@ -33,6 +35,27 @@ def suppress_warnings(categories: Iterable[Type[Warning]]) -> Iterator[None]:
         yield
 
 
+SEACELLS_URL = "https://github.com/dpeerlab/SEACells"
+
+
+def _import_seacells():
+    """Import SEACells (not a dependency of this package) or fail with install pointers."""
+    try:
+        import SEACells
+    except ImportError as exc:
+        raise ImportError(
+            "scnestedwgcna-seacells needs the SEACells package, which is not installed "
+            f"with scnestedwgcna. See {SEACELLS_URL}; the setup tested with scnestedwgcna "
+            f'(Python >= 3.11) is: uv pip install "git+{SEACELLS_URL}.git" ipython '
+            '"anndata<0.12" "zarr<3" "pandas<3" (see the README, Install). '
+            "You can also skip this step: the other commands only need a metacell x gene "
+            "summed-counts CSV, from any metacell method. "
+            f"Import error: {exc!r} (if SEACells is installed, this is a missing or "
+            "incompatible dependency of SEACells)."
+        ) from exc
+    return SEACells
+
+
 def build_group_seacell_adata(
     adata: ad.AnnData,
     celltype_column: str = "celltype",          # Column in adata.obs containing cell type labels
@@ -48,6 +71,9 @@ def build_group_seacell_adata(
     """
     Build SEACell metacells with cell-type-aware aggregation
     """
+    import anndata as ad
+
+    SEACells = _import_seacells()
 
     # Get cell type information
     if celltype_column not in adata.obs.columns:
@@ -114,7 +140,17 @@ def build_group_seacell_adata(
 
         model.construct_kernel_matrix()
         model.initialize_archetypes()
-        model.fit()
+        try:
+            model.fit()
+        except RuntimeWarning as exc:
+            # SEACells raises (not warns) when max_iter is reached without convergence,
+            # but only after writing adata.obs["SEACell"]; keep those last assignments.
+            if "SEACell" not in adata_subset.obs:
+                raise
+            warnings.warn(
+                f"Group {group}: SEACells did not converge ({exc}); "
+                f"using the last assignments for its {n_SEACells} metacells."
+            )
 
         # Rename SEACells to include group info
         if batch is not None:
@@ -176,6 +212,9 @@ def main(
     target_total: float = 1e4,
     log1p: bool = False,
 ) -> ad.AnnData:
+    _import_seacells()  # fail early, before reading the h5ad
+    import scanpy as sc
+
     with suppress_warnings([FutureWarning, UserWarning]):
         adata = sc.read_h5ad(adata_path)
         SEACell_sym_adata, _ = build_group_seacell_adata(
@@ -292,8 +331,9 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return args
 
 
-if __name__ == "__main__":
-    args = parse_arguments(argv=None)
+def cli(argv: Optional[List[str]] = None) -> None:
+    """Console entry point (`scnestedwgcna-seacells`)."""
+    args = parse_arguments(argv)
     main(
         adata_path=args.adata_path,
         celltype_column=args.celltype_column,
@@ -311,3 +351,7 @@ if __name__ == "__main__":
         target_total=args.target_total,
         log1p=args.log1p,
     )
+
+
+if __name__ == "__main__":
+    cli()

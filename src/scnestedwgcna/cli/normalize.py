@@ -2,7 +2,7 @@ import argparse
 
 import pandas as pd
 
-from src.normalization import (
+from scnestedwgcna.normalization import (
     groups_from_metacell_names,
     normalize_metacell_counts,
     write_normalization_outputs,

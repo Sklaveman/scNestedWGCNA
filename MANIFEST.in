@@ -1,0 +1,6 @@
+include LICENSE README.md CHANGELOG.md
+recursive-include tests *.py *.csv *.ini
+recursive-include examples *.ipynb *.csv
+recursive-include docs *.md
+prune tests/__pycache__
+global-exclude .DS_Store *.pyc

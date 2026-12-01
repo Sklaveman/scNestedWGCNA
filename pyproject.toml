@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scnestedwgcna"
+dynamic = ["version"]
+description = "Hierarchical gene module detection (coarse and fine-grained modules) from single-cell RNA-seq metacells"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy>=1.11",  # scipy.stats.false_discovery_control
+    "scikit-learn",
+    "umap-learn",
+    "hdbscan",
+    "optuna",
+    "networkx",
+    "joblib",
+]
+
+[project.optional-dependencies]
+plotting = ["plotly"]
+dev = ["pytest"]
+
+[project.scripts]
+scnestedwgcna = "scnestedwgcna.cli.scnested_wgcna:main"
+scnestedwgcna-normalize = "scnestedwgcna.cli.normalize:main"
+scnestedwgcna-seacells = "scnestedwgcna.cli.seacells:cli"
+
+[tool.setuptools.dynamic]
+version = { attr = "scnestedwgcna.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,281 +1,15 @@
+"""DensMAP UMAP + HDBSCAN clustering: CGMs (`get_cgms`) and FGMs (`get_fgms_from_cgm`)."""
 import copy
-import warnings
 import numpy as np
 import pandas as pd
 import hdbscan
 import umap
-from scipy.linalg import eigh
-from scipy.stats import false_discovery_control, norm, rankdata
+from typing import Dict, List, Optional, Set, Tuple
 
-from src.confounder_regression import regress_out_confounder
-
-from contextlib import contextmanager
-from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple, Type, Union
-
-
-def get_adjacency(
-    expressions: np.ndarray,
-    alpha: float = 2,
-    signed: bool = False,
-    method: str = "pearson",
-) -> np.ndarray:
-    """Compute adjacency matrix from gene expression data."""
-    if method.lower() == "pearson":
-        # Pearson correlation
-        correlations = np.corrcoef(expressions, rowvar=False)
-    elif method.lower() == "spearman":
-        # Spearman correlation - convert to ranks first
-        # Rank each gene across samples
-        ranked_expr = rankdata(expressions, axis=0)
-
-        # Compute Pearson correlation on ranks
-        correlations = np.corrcoef(ranked_expr, rowvar=False)
-    else:
-        raise ValueError(
-            f"Method '{method}' not supported. Use 'pearson' or 'spearman'."
-        )
-
-    # Apply soft thresholding
-    if signed:
-        # Signed network: scale correlations from [-1, 1] to [0, 1]
-        adj = ((1 + correlations) / 2) ** alpha
-    else:
-        # Unsigned network: use absolute correlations
-        adj = np.abs(correlations) ** alpha
-
-    return adj.astype(np.float32)
-
-
-def symmetrize(square_sym_matrix: np.ndarray) -> np.ndarray:
-    return (square_sym_matrix + square_sym_matrix.T) / 2
-
-
-def core_decomposition(data: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    connectivity = data.sum(axis=0)
-    indexes = np.zeros(len(connectivity), dtype=int)
-    degeneracy = np.zeros(len(connectivity))
-    for i in range(len(data)):
-        idx = np.argmin(connectivity)
-        connectivity -= data[idx]
-        indexes[i] = idx
-        degeneracy[i] = connectivity[idx]
-        connectivity[idx] = np.inf
-    return indexes, degeneracy
-
-
-def errode_clusters(clusters: np.ndarray, dissim: np.ndarray) -> np.ndarray:
-    new_clusters = clusters.copy()
-    for i in (
-        np.unique(clusters)
-        if clusters.dtype.kind in ("S", "U", "O")
-        else range(clusters.max() + 1)
-    ):
-        cluster = np.where(clusters == i)[0]
-        if len(cluster) == 0:  # gap in integer labels (e.g. cluster emptied by noise calls)
-            continue
-        new_clusters[cluster] = "-1" if type(i) is str else -1
-        if len(cluster) < 2:  # no core to extract from a singleton
-            continue
-        genes = dissim[cluster][:, cluster]
-        indexes, degeneracy = core_decomposition(1 - genes)
-        new_clusters[cluster[indexes[np.argmax(degeneracy) :]]] = i
-    return new_clusters
-
-
-def _rank_zscore(values: np.ndarray) -> np.ndarray:
-    """Rank-transform each column (average ties), centre it and divide by its
-    ddof=0 std, so Pearson on the result equals Spearman (consistent with
-    `get_adjacency(method="spearman")`). Zero-variance columns become all zeros."""
-    ranks = rankdata(values, axis=0)
-    ranks = ranks - ranks.mean(axis=0)
-    sd = ranks.std(axis=0)
-    sd[sd == 0] = 1.0
-    return ranks / sd
-
-
-def topk_coexpression_filter(
-    expr_df: pd.DataFrame,
-    k: int = 5,
-    n_perm: int = 20,
-    n_sparsity_bins: int = 10,
-    fdr: float = 0.1,
-    chunk_size: int = 1000,
-    random_state: int = 42,
-) -> pd.DataFrame:
-    """
-    Flag genes with no detectable co-expression partner (CGM-level pre-filter).
-
-    Statistic: mean of a gene's `k` largest Spearman correlations (signed, self
-    excluded) with all other genes, computed in chunks of `chunk_size` genes so
-    the G x G matrix is never held in memory (float32).
-
-    Null: for each of `n_perm` permutations ONE full matrix is drawn with every
-    gene's metacell values permuted independently (so results do not depend on
-    `chunk_size`); each permuted gene is correlated with the UNPERMUTED other
-    genes and gets the same top-k mean. Only an `n_perm x G` array of null
-    statistics is kept. Null statistics are pooled within quantile bins of the
-    gene's zero fraction; p = (1 + #pooled_null >= observed) / (1 + n_pooled);
-    BH across genes; `is_noise = qval > fdr`. Zero-variance genes (constant but
-    non-zero genes are not removed by `load_and_filter_data`) get p = 1 and are
-    always noise.
-
-    Caveats:
-      - Pooling assumes genes of similar sparsity share a null distribution.
-      - Metacells are not independent, so the p-values are somewhat
-        anticonservative.
-      - `k` must stay below the smallest module size you want to keep: a gene
-        in a module of fewer than ~k+1 genes cannot have k real partners.
-      - With few genes (G < ~300) the pooled null is small and BH can only
-        reject if several genes are strongly co-expressed.
-      - Genes with weak true partners (r ~ 0.3) can be dropped when G is large,
-        since the null top-k mean grows with G; the removal is irreversible
-        (done before UMAP / CGM clustering).
-
-    Returns a DataFrame indexed by gene with `topk_mean, zero_frac,
-    sparsity_bin, pval, qval, is_noise`.
-    """
-    n, G = expr_df.shape
-    if G <= k:
-        raise ValueError(f"need more than k={k} genes, got {G}")
-    Z = _rank_zscore(expr_df.values).astype(np.float32)
-    zero_var = ~Z.any(axis=0)
-    rng = np.random.default_rng(random_state)
-
-    def topk_means(query: np.ndarray) -> np.ndarray:
-        out = np.empty(G, dtype=np.float32)
-        for s in range(0, G, chunk_size):
-            e = min(s + chunk_size, G)
-            corr = query[:, s:e].T @ Z / n
-            corr[np.arange(e - s), np.arange(s, e)] = -np.inf  # exclude self
-            out[s:e] = np.partition(corr, G - k, axis=1)[:, G - k :].mean(axis=1)
-        return out
-
-    observed = topk_means(Z)
-    null = np.empty((n_perm, G), dtype=np.float32)
-    for b in range(n_perm):
-        null[b] = topk_means(rng.permuted(Z, axis=0))
-
-    zero_frac = (expr_df.values == 0).mean(axis=0)
-    if np.ptp(zero_frac) == 0:
-        bins = np.zeros(G, dtype=int)
-    else:
-        bins = pd.qcut(zero_frac, n_sparsity_bins, labels=False, duplicates="drop")
-        bins = np.nan_to_num(np.asarray(bins, dtype=float), nan=0).astype(int)
-
-    pval = np.empty(G)
-    for b in np.unique(bins):
-        idx = np.where(bins == b)[0]
-        pooled = np.sort(null[:, idx].ravel())
-        count_ge = len(pooled) - np.searchsorted(pooled, observed[idx], side="left")
-        pval[idx] = (1 + count_ge) / (1 + len(pooled))
-    pval[zero_var] = 1.0
-
-    qval = false_discovery_control(pval)
-    return pd.DataFrame(
-        {
-            "topk_mean": observed,
-            "zero_frac": zero_frac,
-            "sparsity_bin": bins,
-            "pval": pval,
-            "qval": qval,
-            "is_noise": (qval > fdr) | zero_var,
-        },
-        index=expr_df.columns,
-    )
-
-
-def kme_noise(
-    expr_df: pd.DataFrame,
-    labels: np.ndarray,
-    tested: Optional[np.ndarray] = None,
-    fdr: float = 0.05,
-    min_kme: float = 0.3,
-) -> pd.DataFrame:
-    """
-    Flag genes that are not related to their own module (FGM-level noise test).
-    It is an alternative to the HDBSCAN's native noise (outlier) detection method.
-
-    `expr_df` (metacells x genes) must be RAW, un-normalized expression: kME
-    computed on normalized expression cannot detect noise (measured on
-    ImmFocus-normalized data: decoys keep a median kME of ~0.5 there, while on
-    raw expression decoys sit at ~0.07 vs ~0.87 for real genes; not re-measured
-    for the confounder regression, see evaluation/decoy_noise_eval.py).
-    `labels` (int per gene, `expr_df.columns` order) defines each gene's
-    eigengene; `get_fgms_from_cgm` passes the FINE FGM labels, so that a gene of
-    a small FGM is tested against its own FGM rather than against the PC1 of a
-    merged module that a larger constituent may dominate. Label -1 means "no
-    module".
-
-    Per module (label != -1), ALL genes carrying that label build the
-    eigengene: PC1 of the rank-z-scored genes, sign-aligned with their mean.
-    kME is the Spearman correlation of a gene with its leave-one-out eigengene
-    (recomputed without the gene, for every module size). The p-value is the
-    upper tail of the exact permutation null (standardised gene vs. fixed
-    standardised eigengene has mean 0 and variance 1/(n-1)):
-    `norm.sf(arctanh(kme) * sqrt(n_metacells - 3))`, no permutations needed.
-    BH runs over the tested genes of THIS call only, so it is per CGM when
-    called once per CGM. `is_noise = (qval > fdr) | (kme < min_kme)`.
-
-    This asks "is this gene related to its module at all"; it is not an FDR on
-    module membership (genes were selected into the module because they
-    correlate). `min_kme=0.3` was chosen on one benchmark (multisim 1140, where
-    the floor removed 0.5% of real genes); re-check it with
-    `evaluation/decoy_noise_eval.py` on other data.
-
-    `tested` (bool per gene, default all) selects the genes that get a p-value,
-    enter BH and can be flagged. Genes that are not tested, or have label -1,
-    or sit in a module with fewer than 4 genes (not testable; label left as
-    is) get NaN statistics and `is_noise=False`: the caller decides what to do
-    with them. A tested zero-variance gene in a testable module is noise with
-    NaN statistics.
-
-    Returns a DataFrame indexed by gene with `module, kme, pval, qval, is_noise`.
-    """
-    n, G = expr_df.shape
-    labels = np.asarray(labels)
-    tested = np.ones(G, dtype=bool) if tested is None else np.asarray(tested, dtype=bool)
-    Z = _rank_zscore(expr_df.values)
-    zero_var = ~Z.any(axis=0)
-
-    kme = np.full(G, np.nan)
-    testable = np.zeros(G, dtype=bool)
-    for lab in np.unique(labels):
-        idx = np.where(labels == lab)[0]
-        if lab == -1 or len(idx) < 4:
-            continue
-        testable[idx] = True
-        Zm = Z[:, idx]
-        Zc = Zm - Zm.mean(axis=0)
-        Zm_sum = Zm.sum(axis=1)
-        gram = Zc @ Zc.T                     # n x n; leave-one-out PC1 = top eigenvector of gram - x x^T
-        for pos, g in enumerate(idx):
-            if not tested[g] or zero_var[g]:
-                continue
-            x = Zc[:, pos]
-            _w, vec = eigh(gram - np.outer(x, x), subset_by_index=[n - 1, n - 1])
-            e = vec[:, 0]
-            rest_mean = (Zm_sum - Zm[:, pos]) / (len(idx) - 1)
-            if np.dot(e, rest_mean - rest_mean.mean()) < 0:
-                e = -e
-            e = _rank_zscore(e[:, None])[:, 0]
-            kme[g] = Zm[:, pos] @ e / n
-
-    pval = np.full(G, np.nan)
-    qval = np.full(G, np.nan)
-    has_stat = ~np.isnan(kme)
-    if has_stat.any():
-        pval[has_stat] = norm.sf(
-            np.arctanh(np.clip(kme[has_stat], -0.999999, 0.999999)) * np.sqrt(n - 3)
-        )
-        qval[has_stat] = false_discovery_control(pval[has_stat])
-
-    is_noise = np.zeros(G, dtype=bool)
-    is_noise[has_stat] = (qval[has_stat] > fdr) | (kme[has_stat] < min_kme)
-    is_noise |= testable & tested & zero_var
-    return pd.DataFrame(
-        {"module": labels, "kme": kme, "pval": pval, "qval": qval, "is_noise": is_noise},
-        index=expr_df.columns,
-    )
+from scnestedwgcna.utils import _prefix
+from scnestedwgcna.graph import get_adjacency, symmetrize, errode_clusters
+from scnestedwgcna.noise import kme_noise
+from scnestedwgcna.dominant_signal_attenuation import attenuate_dominant_signal
 
 
 def _dissimilarity(data: pd.DataFrame) -> np.ndarray:
@@ -468,7 +202,10 @@ def recondense_labels(
 
 
 def _soft_labels(clusterer: hdbscan.HDBSCAN) -> np.ndarray:
-    """Soft-assignment label of every point: argmax of its HDBSCAN membership vector."""
+    """Soft-assignment label of every point: argmax of its HDBSCAN membership vector.
+    If the fit selected no cluster, all points are `-1` (as in `recondense_soft_labels`)."""
+    if (clusterer.labels_ == -1).all():
+        return np.full(len(clusterer.labels_), -1)
     soft = hdbscan.all_points_membership_vectors(clusterer)
     return np.array([int(np.argmax(x)) for x in soft])
 
@@ -478,21 +215,27 @@ def recondense_soft_labels(clusterer: hdbscan.HDBSCAN, min_cluster_size: int) ->
     Soft-assignment version of `recondense_labels`: every point gets the argmax
     of its HDBSCAN membership vector at the re-condensed `min_cluster_size`, so
     there is no native `-1`. Works on a shallow copy of `clusterer` whose
-    condensed tree and prediction data are replaced (the original is not
-    modified); needs `prediction_data=True` at fit time (`get_clust` does that).
+    condensed tree, `labels_` and prediction data are replaced (the original is
+    not modified), so it also works on a `prediction_data=False` fit. `labels_`
+    must be replaced too: hdbscan 0.8.44 derives the selected clusters from it.
     Cluster numbering matches `recondense_labels` (sorted selected clusters).
     If no cluster is selected at this cut, all points are `-1`.
     """
     from hdbscan._hdbscan_tree import condense_tree
 
+    labels = recondense_labels(clusterer, min_cluster_size=min_cluster_size)
+    n = len(labels)
+    if (labels == -1).all():  # no cluster at this cut
+        return np.full(n, -1)
     c2 = copy.copy(clusterer)
     c2.condensed_tree_ = condense_tree(
         clusterer.single_linkage_tree_.to_numpy(), min_cluster_size
     )
+    c2.labels_ = labels
     c2.generate_prediction_data()
     soft = hdbscan.all_points_membership_vectors(c2)
     if soft.ndim != 2:  # no cluster selected: hdbscan returns a 1-D zero array
-        return np.full(len(clusterer.labels_), -1)
+        return np.full(n, -1)
     return soft.argmax(axis=1)
 
 
@@ -519,14 +262,6 @@ def _union_of_fine(fine_int: np.ndarray, coarse_int: np.ndarray) -> np.ndarray:
     return merged
 
 
-NOISE_MODULE = "module_-1"  # the one noise module: CGM, kME and core-erosion noise all end here
-
-
-def _prefix(name: str, labels: Iterable[int]) -> list:
-    """`name_label` string for every label; label -1 (noise) is always `NOISE_MODULE`."""
-    return [NOISE_MODULE if label == -1 else f"{name}_{label}" for label in labels]
-
-
 def get_cgms(
     expr_df: pd.DataFrame,
     min_clust_size: int,
@@ -541,7 +276,7 @@ def get_cgms(
 ]:
     """
     CGM extraction. `noise_method="none"`: every gene goes to its soft-argmax
-    cluster (no `module_-1`). `"hdbscan"`: genes with HDBSCAN-native noise
+    cluster (`module_-1` only if HDBSCAN finds no cluster at all). `"hdbscan"`: genes with HDBSCAN-native noise
     labels (`clusterer.labels_ == -1`) become `module_-1` and all others keep
     their native HDBSCAN label. `core_module` is the eroded dense core in both.
     Returns `(dissim, embedding, modules_df, module_counts, clusterer)`.
@@ -584,6 +319,12 @@ def get_cgms(
     return dissim, embedding, modules_df, module_counts, clusterer
 
 
+def _kme_test(raw_expr_df: pd.DataFrame, fine_int: np.ndarray, merged_int: np.ndarray, kme_fdr: float, kme_min: float) -> pd.DataFrame:
+    """FGM-stage kME test, shared by the output and the FGM parameter sweep: raw
+    expression, fine-FGM eigengenes, only genes that have a merged module are tested."""
+    return kme_noise(raw_expr_df, fine_int, tested=(merged_int != -1), fdr=kme_fdr, min_kme=kme_min)
+
+
 def _assemble_merged_labels(
     merged_int: np.ndarray,
     fine_int: np.ndarray,
@@ -612,13 +353,7 @@ def _assemble_merged_labels(
     kme = np.full(len(merged), np.nan)
     kme_qval = np.full(len(merged), np.nan)
     if noise_method == "kme":
-        result = kme_noise(
-            module_expr_df,
-            fine_int,
-            tested=(merged_int != -1),
-            fdr=kme_fdr,
-            min_kme=kme_min,
-        )
+        result = _kme_test(module_expr_df, fine_int, merged, kme_fdr, kme_min)
         merged[result.is_noise.to_numpy()] = -1
         kme = result.kme.to_numpy()
         kme_qval = result.qval.to_numpy()
@@ -635,7 +370,7 @@ def _assemble_merged_labels(
     )
 
 
-def _select_normalization(
+def _select_attenuation(
     module_expr_df: pd.DataFrame,
     best_umap_params: Dict,
     optimize_clust_params: bool,
@@ -650,64 +385,76 @@ def _select_normalization(
     method: str,
     core: Optional[List[str]],
     hdbscan_n_jobs: int,
-    norm_k: float,
-    tune_norm_k: bool,
-    norm_k_lst: List[float],
-    norm_corr_thr_lst: Optional[List[float]],
+    attenuation_k: float,
+    tune_attenuation_k: bool,
+    attenuation_k_lst: List[float],
+    attenuation_corr_thr_lst: Optional[List[float]],
     input_is_log: bool,
+    random_state: int = 42,
+    run_signal_attenuation: bool = False,
+    noise_method: str = "kme",
+    kme_fdr: float = 0.05,
+    kme_min: float = 0.3,
 ) -> Tuple[pd.DataFrame, Dict, Dict]:
     """
-    Tier 1 / Tier 2 normalization choice of `get_fgms_from_cgm()` (same arguments).
-    Returns `(normalized_module, norm_settings, final_cluster_params)`;
+    Tier 1 / Tier 2 dominant-signal attenuation choice of `get_fgms_from_cgm()` (same arguments).
+    Returns `(attenuated_module, attenuation_settings, final_cluster_params)`;
     `final_cluster_params` has `min_clust_size`, `min_samples`,
     `merge_size_multiplier`, `n_neighbors`, `n_components`, `min_dist` for the
     final fit (UMAP values from `best_umap_params` unless Tier 2 ran).
     """
     # lazy: parameter_optimization imports this module; resolved at call time
-    from src.parameter_optimization import (
+    from scnestedwgcna.parameter_optimization import (
         _sizes_from_fracs,
         optimize_fgm_clustering_params,
-        select_confounder_params,
+        select_attenuation_params,
     )
 
     n_genes_in_cgm = module_expr_df.shape[1]
     final_cluster_params = None  # set by Tier 2 only
 
-    print("Normalization parameter selection (Tier 1: INGS bootstrap stability).")
-    tier1_kwargs = {} if norm_corr_thr_lst is None else {"corr_thr_lst": norm_corr_thr_lst}
-    shortlist = select_confounder_params(
-        module_expr_df,
-        core=core,
-        method=method,
-        input_is_log=input_is_log,
-        **tier1_kwargs,
-    )
+    shortlist = []
+    if run_signal_attenuation:
+        print("Attenuation parameter selection (Tier 1: INGS bootstrap stability).")
+        tier1_kwargs = {} if attenuation_corr_thr_lst is None else {"corr_thr_lst": attenuation_corr_thr_lst}
+        shortlist = select_attenuation_params(
+            module_expr_df,
+            core=core,
+            method=method,
+            input_is_log=input_is_log,
+            random_state=random_state,
+            **tier1_kwargs,
+        )
+        if not shortlist:
+            print("WARNING: no valid INGS candidates. Using the unattenuated module expression.")
 
-    def _normalize(ings: List[str], k: float) -> pd.DataFrame:
-        return regress_out_confounder(module_expr_df, ings, k=k, input_is_log=input_is_log)
+    # `ings=None` marks the unattenuated candidate
+    unattenuated = {"corr_thr": np.nan, "ings": None, "n_ings": 0}
 
-    norm_settings = {
+    def _attenuate(ings: Optional[List[str]], k: float) -> pd.DataFrame:
+        if ings is None:
+            return module_expr_df.copy()
+        return attenuate_dominant_signal(module_expr_df, ings, k=k, input_is_log=input_is_log)
+
+    attenuation_settings = {
         "corr_thr": np.nan,
         "k": np.nan,
         "n_ings": np.nan,
         "knowledge_score": np.nan,
     }
 
-    if not shortlist:
-        print(
-            "WARNING: no valid INGS candidates. Falling back to raw module expression."
-        )
-        normalized_module = module_expr_df.copy()
+    if not optimize_clust_params and not shortlist:
+        attenuated_module = module_expr_df.copy()
     elif not optimize_clust_params:
         # No downstream clustering optimization requested: Tier 2 (which needs
         # a full clustering-parameter sweep per candidate) doesn't run. Take
         # Tier 1's best candidate by stability as-is.
         chosen = shortlist[0]
-        normalized_module = _normalize(chosen["ings"], norm_k)
-        norm_settings.update(corr_thr=chosen["corr_thr"], k=norm_k, n_ings=chosen["n_ings"])
+        attenuated_module = _attenuate(chosen["ings"], attenuation_k)
+        attenuation_settings.update(corr_thr=chosen["corr_thr"], k=attenuation_k, n_ings=chosen["n_ings"])
         print(
-            f"Normalization (no clustering optimization): corr_thr={chosen['corr_thr']}, "
-            f"k={norm_k}, n_INGS={chosen['n_ings']}"
+            f"Attenuation (no clustering optimization): corr_thr={chosen['corr_thr']}, "
+            f"k={attenuation_k}, n_INGS={chosen['n_ings']}"
         )
     else:
         if min_clust_frac_lst is None:
@@ -719,20 +466,21 @@ def _select_normalization(
 
         min_clust_size_lst = _sizes_from_fracs(min_clust_frac_lst, n_genes_in_cgm, 2)
 
-        # norm_k first, so ties (strict >) fall back to the default k
-        k_lst = [norm_k] + [k for k in norm_k_lst if k != norm_k] if tune_norm_k else [norm_k]
+        # attenuation_k first, so ties (strict >) fall back to the default k
+        k_lst = [attenuation_k] + [k for k in attenuation_k_lst if k != attenuation_k] if tune_attenuation_k else [attenuation_k]
 
         print(
-            f"Submodules identification (Tier 2: scoring {len(shortlist)} "
-            f"corr_thr x {len(k_lst)} k candidates by downstream knowledge_score)."
+            f"Submodules identification (Tier 2: scoring the unattenuated matrix and "
+            f"{len(shortlist)} corr_thr x {len(k_lst)} k candidates by downstream knowledge_score)."
         )
         best_overall = None
         table = []
-        for candidate in shortlist:
-            for k in k_lst:
+        # unattenuated first: ties (strict >) keep it; k has no meaning there
+        for candidate in [unattenuated] + shortlist:
+            for k in k_lst if candidate["ings"] is not None else [np.nan]:
                 # matrices are built per candidate and dropped, never all held at once
                 params, score = optimize_fgm_clustering_params(
-                    _normalize(candidate["ings"], k),
+                    _attenuate(candidate["ings"], k),
                     best_umap_params=best_umap_params,
                     min_clust_size_lst=min_clust_size_lst,
                     min_samples_lst=min_samples_lst,
@@ -740,6 +488,11 @@ def _select_normalization(
                     gene_network=gene_network,
                     gene_pathway_dict=gene_pathway_dict,
                     hdbscan_n_jobs=hdbscan_n_jobs,
+                    random_state=random_state,
+                    noise_method=noise_method,
+                    kme_fdr=kme_fdr,
+                    kme_min=kme_min,
+                    raw_expr_df=module_expr_df,
                 )
                 table.append((candidate["corr_thr"], k, score))
                 print(
@@ -754,7 +507,7 @@ def _select_normalization(
                         "score": score,
                     }
 
-        if tune_norm_k:
+        if tune_attenuation_k:
             print(
                 pd.DataFrame(table, columns=["corr_thr", "k", "knowledge_score"])
                 .round(4)
@@ -762,18 +515,18 @@ def _select_normalization(
             )
         chosen = best_overall["candidate"]
         print(
-            f"Selected normalization: corr_thr={chosen['corr_thr']}, k={best_overall['k']}, "
+            f"Selected attenuation: corr_thr={chosen['corr_thr']}, k={best_overall['k']}, "
             f"n_INGS={chosen['n_ings']} "
             f"(overall best knowledge_score={best_overall['score']:.4f})"
         )
-        norm_settings.update(
+        attenuation_settings.update(
             corr_thr=chosen["corr_thr"],
             k=best_overall["k"],
             n_ings=chosen["n_ings"],
             knowledge_score=best_overall["score"],
         )
 
-        normalized_module = _normalize(chosen["ings"], best_overall["k"])
+        attenuated_module = _attenuate(chosen["ings"], best_overall["k"])
         final_cluster_params = {
             key: best_overall["clust_params"][key]
             for key in (
@@ -791,7 +544,7 @@ def _select_normalization(
             "n_components": best_umap_params["n_components"],
             "min_dist": best_umap_params["min_dist"],
         }
-    return normalized_module, norm_settings, final_cluster_params
+    return attenuated_module, attenuation_settings, final_cluster_params
 
 
 def get_fgms_from_cgm(
@@ -814,15 +567,17 @@ def get_fgms_from_cgm(
     kme_fdr: float = 0.05,
     kme_min: float = 0.3,
     return_raw_embedding: bool = True,
-    norm_k: float = 2.0,
-    tune_norm_k: bool = False,
-    norm_k_lst: List[float] = [0, 1, 2, 3, 4],
-    norm_corr_thr_lst: Optional[List[float]] = None,
+    attenuation_k: float = 2.0,
+    tune_attenuation_k: bool = False,
+    attenuation_k_lst: List[float] = [0, 1, 2, 3, 4],
+    attenuation_corr_thr_lst: Optional[List[float]] = None,
     input_is_log: bool = False,
+    random_state: int = 42,
+    run_signal_attenuation: bool = False,
 ) -> Tuple[pd.DataFrame, Optional[np.ndarray], np.ndarray]:
     """
     Variant B FGM extraction for one CGM. Returns `(submodules_df, embedding_raw,
-    embedding_norm)`.
+    embedding_attenuated)`.
 
     `submodules_df` (indexed by gene): fine `module` / `module_core`,
     `merged_module` / `merged_module_core` (see Merge) and the diagnostics
@@ -833,32 +588,37 @@ def get_fgms_from_cgm(
       * `"kme"` (default): soft assignments (argmax membership vector) for the
         fine and the merged cut, so neither has native noise; the kME test
         (`kme_fdr`, `kme_min`) then sets `module_-1` in the MERGED labels only.
-    Labels are `{parent_module_name}_{label}`; noise is `NOISE_MODULE`. The chosen normalization is in
-    `submodules_df.attrs["normalization"]` (`corr_thr`, `k`, `n_ings`,
+    Labels are `{parent_module_name}_{label}`; noise is `NOISE_MODULE`. The chosen attenuation settings are in
+    `submodules_df.attrs["attenuation"]` (`corr_thr`, `k`, `n_ings`,
     `knowledge_score`; NaN where not applicable, all NaN on the raw fallback).
-    `embedding_norm` is the UMAP fit on the confounder-regressed expression
-    that was clustered; `embedding_raw` the same fit on the unnormalized
+    `embedding_attenuated` is the UMAP fit on the attenuated expression
+    that was clustered; `embedding_raw` the same fit on the unattenuated
     `module_expr_df` (None with `return_raw_embedding=False`), for `plot_3d()`.
 
-    Normalization: log-space per-gene regression on the module's confounder
-    signal (`regress_out_confounder()`, removal weight `|r|^norm_k`).
-    `select_confounder_params()` (Tier 1) shortlists `corr_thr` values by
+    Dominant-signal attenuation (only with `run_signal_attenuation=True`; default False, the
+    module is clustered unattenuated): log-space per-gene regression on the module's dominant
+    signal (`attenuate_dominant_signal()`, removal weight `|r|^attenuation_k`).
+    `select_attenuation_params()` (Tier 1) shortlists `corr_thr` values by
     bootstrap stability of the INGS set; no shortlist falls back to the raw
     expression. `input_is_log=True` skips the `log1p` step.
+    `random_state` seeds every UMAP fit and the Tier 1 bootstrap.
 
     Two regimes:
       * `optimize_clust_params=False`: the best Tier 1 candidate with
-        `k = norm_k`, clustering with `min_clust_size` / `min_samples` /
+        `k = attenuation_k` (the raw expression without `run_signal_attenuation`), clustering with `min_clust_size` / `min_samples` /
         `merge_size_multiplier`, UMAP from `best_umap_params` (`n_neighbors`
         halved + 1).
-      * `optimize_clust_params=True` (Tier 2): every shortlisted candidate (x
-        `norm_k_lst` with `tune_norm_k=True`; `norm_k` first, ties keep the
+      * `optimize_clust_params=True` (Tier 2): the unattenuated matrix and, with
+        `run_signal_attenuation`, every shortlisted candidate (x
+        `attenuation_k_lst` with `tune_attenuation_k=True`; `attenuation_k` first, ties keep the
         earlier candidate, strict `>`) is scored by the `knowledge_score` of
         `optimize_fgm_clustering_params()`, which searches `min_clust_size` as
         fractions of the CGM's gene count (`min_clust_frac_lst`),
         `min_samples_lst` and `merge_size_multiplier_lst`; the winner's
-        parameters (UMAP included) are used. `tune_norm_k` without
-        `optimize_clust_params` raises ValueError.
+        parameters (UMAP included) are used. The unattenuated matrix comes first
+        (ties keep it); if it wins, `corr_thr` / `k` are NaN and `n_ings` 0.
+        `tune_attenuation_k` without `optimize_clust_params` and
+        `run_signal_attenuation` raises ValueError.
 
     Merge: `merged_module` re-condenses the SAME HDBSCAN tree as the fine
     labels at `max(min_clust_size + 1, round(min_clust_size *
@@ -876,18 +636,21 @@ def get_fgms_from_cgm(
 
     if noise_method not in ("hdbscan", "kme"):
         raise ValueError(f"noise_method must be 'hdbscan' or 'kme', got {noise_method!r}")
-    if tune_norm_k and not optimize_clust_params:
+    if tune_attenuation_k and not optimize_clust_params:
         raise ValueError(
-            "tune_norm_k=True needs optimize_clust_params=True "
+            "tune_attenuation_k=True needs optimize_clust_params=True "
             "(k is scored by the clustering search)"
         )
+    if tune_attenuation_k and not run_signal_attenuation:
+        raise ValueError("tune_attenuation_k=True needs run_signal_attenuation=True")
 
-    normalized_module, norm_settings, final = _select_normalization(
+    attenuated_module, attenuation_settings, final = _select_attenuation(
         module_expr_df, best_umap_params, optimize_clust_params,
         min_clust_frac_lst, min_samples_lst, merge_size_multiplier_lst,
         gene_network, gene_pathway_dict, min_clust_size, min_samples,
-        merge_size_multiplier, method, core, hdbscan_n_jobs, norm_k,
-        tune_norm_k, norm_k_lst, norm_corr_thr_lst, input_is_log,
+        merge_size_multiplier, method, core, hdbscan_n_jobs, attenuation_k,
+        tune_attenuation_k, attenuation_k_lst, attenuation_corr_thr_lst, input_is_log, random_state,
+        run_signal_attenuation, noise_method=noise_method, kme_fdr=kme_fdr, kme_min=kme_min,
     )
     min_clust_size, min_samples = final["min_clust_size"], final["min_samples"]
     merge_size_multiplier = final["merge_size_multiplier"]
@@ -899,25 +662,25 @@ def get_fgms_from_cgm(
     # codepath as CGM extraction, so soft-assignment / errode_clusters parity
     # with the rest of the pipeline is preserved regardless of how the
     # parameters were chosen.
-    dissim, embedding_norm, clusterer = get_clust(
-        normalized_module,
+    dissim, embedding_attenuated, clusterer = get_clust(
+        attenuated_module,
         min_clust_size=min_clust_size,
         min_samples=min_samples,
         n_neighbors=n_neighbors_final,
         min_dist=min_dist_final,
         n_components=n_components_final,
-        random_state=42,
+        random_state=random_state,
         hdbscan_n_jobs=hdbscan_n_jobs,
     )
 
-    # Same fit, on the CGM's unnormalized expression instead of the
-    # normalized one, purely for visual before/after comparison
+    # Same fit, on the CGM's unattenuated expression instead of the
+    # attenuated one, purely for visual before/after comparison
     # (see plot_3d() in the docstring above); only the UMAP part is needed.
     # Skipped (None) with return_raw_embedding=False, as the CLI does.
     embedding_raw = None
     if return_raw_embedding:
         _dissim_raw, embedding_raw = _embed_dissim(
-            module_expr_df, n_neighbors_final, min_dist_final, n_components_final, 42
+            module_expr_df, n_neighbors_final, min_dist_final, n_components_final, random_state
         )
 
     subclusters = clusterer.labels_ if noise_method == "hdbscan" else _soft_labels(clusterer)
@@ -927,7 +690,7 @@ def get_fgms_from_cgm(
 
     submodules_df = pd.DataFrame(
         {"module": subclusters, "module_core": core_subclusters},
-        index=normalized_module.columns,
+        index=attenuated_module.columns,
     )
     submodules_df.module = _prefix(parent_module_name, submodules_df.module)
     submodules_df.module_core = _prefix(parent_module_name, submodules_df.module_core)
@@ -950,122 +713,6 @@ def get_fgms_from_cgm(
         kme_min=kme_min,
     )
     submodules_df = pd.concat([submodules_df, merged_df], axis=1)
-    submodules_df.attrs["normalization"] = norm_settings  # after concat, which may drop attrs
+    submodules_df.attrs["attenuation"] = attenuation_settings  # after concat, which may drop attrs
 
-    return submodules_df, embedding_raw, embedding_norm
-
-
-def save_modules_to_gmt(
-    data: Union[pd.DataFrame, dict[str, list[str]]],
-    output_filename: str = "gene_modules.gmt",
-) -> None:
-    """
-    Saves gene modules from a DataFrame or a dictionary to a GMT file.
-
-    Args:
-        data: Pandas DataFrame with columns `gene` and `module` (written sorted
-              by module), or a dictionary where keys are module names and values
-              are lists of gene symbols (written in dict order).
-        output_filename: Name of the output GMT file (with a default: "gene_modules.gmt").
-    """
-
-    if isinstance(data, pd.DataFrame):
-        if not all(col in data.columns for col in ["gene", "module"]):
-            raise ValueError(
-                "DataFrame must contain columns named 'gene' and 'module'."
-            )
-
-        modules = data.groupby("module")["gene"].apply(list).items()
-
-    elif isinstance(data, dict):
-        modules = data.items()
-
-    else:
-        raise TypeError("Input data must be a Pandas DataFrame or a dictionary.")
-
-    with open(output_filename, "w") as f:
-        for module_name, genes in modules:
-            genes_str = "\t".join(genes)
-            f.write(f"{module_name}\t{module_name}\t{genes_str}\n")
-
-
-def plot_3d(X: np.ndarray, y: np.ndarray, title: str = "Gene embedding visualization", dot_size: int = 5) -> None:
-    """
-    Interactive 3D scatter of genes colored by module assignment, using the
-    first 3 columns of an embedding (e.g. the first 3 UMAP components from
-    `get_clust()`/`get_fgms_from_cgm()`).
-
-    For comparing unnormalized vs. confounder-regressed structure within a
-    CGM, call this twice on `get_fgms_from_cgm()`'s two embedding outputs
-    (colored by the same `submodules_df["module"]` labels so the two plots
-    are directly comparable):
-
-        submodules_df, embedding_raw, embedding_norm = get_fgms_from_cgm(...)
-        plot_3d(embedding_raw, submodules_df["module"].values, title="Unnormalized")
-        plot_3d(embedding_norm, submodules_df["module"].values, title="Regression-normalized")
-    """
-    from plotly.offline import iplot
-    import plotly.graph_objs as go
-    from plotly.colors import qualitative
-
-    if not isinstance(X, pd.DataFrame):
-        X = pd.DataFrame(X)
-
-    digits_3d = pd.DataFrame(
-        {
-            "x": X.iloc[:, 0],
-            "y": X.iloc[:, 1],
-            "z": X.iloc[:, 2],
-            "label": y,
-            "index_name": X.index.astype(str),
-        }
-    )
-
-    if y.dtype.kind in ("U", "S"):
-        unique_labels = sorted(np.unique(y), key=lambda x: int(x.split("_")[-1]))
-    else:
-        unique_labels = np.unique(y)
-
-    n_classes = len(unique_labels)
-
-    if n_classes <= 10:
-        colors = qualitative.Plotly
-    elif n_classes <= 24:
-        colors = qualitative.Dark24
-    else:
-        colors = qualitative.Alphabet * (n_classes // 26 + 1)
-
-    data = []
-    for i, label_name in enumerate(unique_labels):
-        subset = digits_3d[digits_3d["label"] == label_name]
-        color = colors[i]
-
-        trace = go.Scatter3d(
-            x=subset["x"],
-            y=subset["y"],
-            z=subset["z"],
-            mode="markers",
-            marker={"size": dot_size, "color": color},
-            name=str(label_name),
-            text=subset["index_name"],
-            hovertemplate=(
-                "<b>Gene:</b> %{text}<br>"
-                + "<b>X:</b> %{x}<br>"
-                + "<b>Y:</b> %{y}<br>"
-                + "<b>Z:</b> %{z}<br>"
-                + "<extra></extra>"
-            ),
-        )
-        data.append(trace)
-
-    layout = go.Layout(title=title, width=900, height=600)
-    fig = go.Figure(data=data, layout=layout)
-    iplot(fig, show_link=False)
-
-
-@contextmanager
-def suppress_warnings(categories: Iterable[Type[Warning]]) -> Iterator[None]:
-    with warnings.catch_warnings():
-        for category in categories:
-            warnings.filterwarnings("ignore", category=category)
-        yield
+    return submodules_df, embedding_raw, embedding_attenuated
