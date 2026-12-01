@@ -15,4 +15,5 @@ CLAUDE.md
 AGENTS.md
 dist/
 build/
+graphify-out/
 *.egg-info/

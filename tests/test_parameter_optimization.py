@@ -77,9 +77,14 @@ def test_build_knowledge_graph_edges_only_between_genes_sharing_pathway():
     assert G["b"]["c"]["shared_pathways"] == ["P2"]
 
 
-def test_build_knowledge_graph_gene_missing_from_dict_raises():
-    with pytest.raises(KeyError):
-        build_knowledge_graph(["a", "zzz"], {"a": {"P"}})
+def test_knowledge_score_gene_missing_from_pathway_dict_has_no_known_links():
+    # known = ab de; clusters {abc}{def}: a=2, b=4, c=0, d=9 -> 18/sqrt(6*2*13*9)
+    partial = {g: {"P1"} for g in "ab"} | {g: {"P2"} for g in "de"}
+    full = partial | {"c": set(), "f": set()}
+    labels = np.array([0, 0, 0, 1, 1, 1])
+    score = compute_knowledge_score(_expr(), labels, gene_pathway_dict=partial)
+    assert score == compute_knowledge_score(_expr(), labels, gene_pathway_dict=full)
+    assert score == pytest.approx(18 / np.sqrt(1404))
 
 
 def test_knowledge_score_hand_computed_from_gene_network():
@@ -192,6 +197,12 @@ def _both_paths(labels, pairs):
     cache = po.precompute_knowledge_edges(expr, net)
     return [compute_knowledge_score(expr, np.array(labels), gene_network=net, knowledge_cache=c)
             for c in (None, cache)]
+
+
+def test_knowledge_score_object_dtype_string_noise_labels():
+    # pandas `.values` gives object arrays; known pairs ab cd are exactly the co-clustered ones
+    labels = np.array(["m_0", "m_0", "m_1", "m_1", "module_-1", "module_-1"], dtype=object)
+    assert _both_paths(labels, [("a", "b"), ("c", "d")]) == pytest.approx([1.0, 1.0])
 
 
 # empty and complete networks check that clustering degeneracy takes precedence

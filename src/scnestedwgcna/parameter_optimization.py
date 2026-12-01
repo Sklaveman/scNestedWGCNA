@@ -66,7 +66,8 @@ def build_knowledge_graph(gene_list: List[str], gene_pathway_dict: Dict[str, Set
     G.add_nodes_from(list(gene_pathway_dict.keys()))
 
     for gene_i, gene_v in combinations(gene_list, 2):
-        shared_pathways = gene_pathway_dict[gene_i] & gene_pathway_dict[gene_v]
+        # an unannotated gene has no known links
+        shared_pathways = gene_pathway_dict.get(gene_i, set()) & gene_pathway_dict.get(gene_v, set())
         if shared_pathways:
             G.add_edge(
                 gene_i,
@@ -108,13 +109,15 @@ def _mcc(a: int, b: int, c: int, d: int) -> float:
     return (a * d - b * c) / math.sqrt(margins) if margins else 0.0
 
 
+def _is_noise(label) -> bool:
+    # per label, not per dtype: object arrays (pandas `.values`) hold strings too
+    return "-1" in label if isinstance(label, str) else label == -1
+
+
 def _knowledge_score_cached(clusters: np.ndarray, cache: _KnowledgeCache) -> float:
     ei, ej, n_edges, n_genes = cache
     uniq, inv = np.unique(clusters, return_inverse=True)
-    if clusters.dtype.type is np.str_:
-        noise = np.array(["-1" in c for c in uniq], dtype=bool)
-    else:
-        noise = np.array([c == -1 for c in uniq], dtype=bool)
+    noise = np.array([_is_noise(c) for c in uniq], dtype=bool)
     sizes = np.bincount(inv, minlength=len(uniq))[~noise].tolist()
     n_coexp = sum(n * (n - 1) // 2 for n in sizes)
     cp_kp = int(((inv[ei] == inv[ej]) & ~noise[inv[ei]]).sum())
@@ -165,12 +168,8 @@ def compute_knowledge_score(
 
     coexp_pairs = set()
     for cluster_id in np.unique(clusters):
-        if clusters.dtype.type is np.str_:
-            if "-1" in cluster_id:
-                continue
-        else:
-            if cluster_id == -1:
-                continue
+        if _is_noise(cluster_id):
+            continue
 
         cluster_indices = np.where(clusters == cluster_id)[0]
         if len(cluster_indices) < 2:
