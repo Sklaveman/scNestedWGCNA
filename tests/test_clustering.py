@@ -240,11 +240,11 @@ def test_fgms_output_structure_no_optimization(monkeypatch, block_df):
     assert list(sub.columns) == ["module", "module_core", "merged_module", "merged_module_core",
                                  "kme", "kme_qval"]
     assert emb_raw.shape == emb_norm.shape == (90, 4)
-    assert sub.module.str.startswith("module_7_").all()
-    # kME-flagged genes in the merged labels are the single noise module
-    assert (sub.merged_module.str.startswith("module_7_") | (sub.merged_module == "module_-1")).all()
-    # soft assignment labels every gene (no -1 in fine module column)
-    assert not sub.module.str.endswith("_-1").any()
+    # kME-flagged genes are the single noise module, in the fine and the merged labels alike
+    for col in ("module", "merged_module"):
+        assert (sub[col].str.startswith("module_7_") | (sub[col] == "module_-1")).all()
+    # soft assignment: the only fine noise is from the kME test
+    np.testing.assert_array_equal(sub.module == "module_-1", sub.merged_module == "module_-1")
 
 
 def test_fgms_core_labels_subset_of_fine_labels(monkeypatch, block_df):

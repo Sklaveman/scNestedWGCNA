@@ -5,11 +5,12 @@ import numpy as np
 import pandas as pd
 from functools import partial
 from joblib import Parallel, delayed, cpu_count
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from scnestedwgcna.utils import (
     _banner,
     frac_range,
+    FGM_MIN_CLUST_SIZES_ABS,
     NOISE_MODULE,
     save_modules_to_gmt,
 )
@@ -68,6 +69,7 @@ def _process_cgm(
     return_embeddings: bool = False,
     random_state: int = 42,
     run_signal_attenuation: bool = False,
+    fgm_min_clust_sizes_abs: Sequence[int] = FGM_MIN_CLUST_SIZES_ABS,
 ) -> Tuple[str, pd.DataFrame, Optional[str], Dict[str, Any]]:
     """
     Module-level (picklable) per-CGM worker, used both for sequential
@@ -92,6 +94,7 @@ def _process_cgm(
             parent_module_name=module,
             optimize_clust_params=optimize_clust_params,
             min_clust_frac_lst=fgm_min_clust_frac_lst,
+            min_clust_sizes_abs=fgm_min_clust_sizes_abs,
             merge_size_multiplier_lst=merge_size_multiplier_lst,
             gene_network=gene_network,
             core=core_genes,
@@ -150,6 +153,7 @@ def extract_all_fgms(
     extra_noise_genes: Optional[List[str]] = None,
     random_state: int = 42,
     run_signal_attenuation: bool = False,
+    fgm_min_clust_sizes_abs: Sequence[int] = FGM_MIN_CLUST_SIZES_ABS,
 ) -> pd.DataFrame:
     """
     Extract all FGMs from given CGMs. Returns just `fgm_df` (the per-CGM
@@ -222,6 +226,7 @@ def extract_all_fgms(
         best_umap_params=best_umap_params,
         optimize_clust_params=optimize_clust_params,
         fgm_min_clust_frac_lst=fgm_min_clust_frac_lst,
+        fgm_min_clust_sizes_abs=fgm_min_clust_sizes_abs,
         merge_size_multiplier_lst=merge_size_multiplier_lst,
         gene_network=gene_network,
         hdbscan_n_jobs=hdbscan_n_jobs,
@@ -333,6 +338,7 @@ def extract_and_save_fgms(
     extra_noise_genes: Optional[List[str]] = None,
     random_state: int = 42,
     run_signal_attenuation: bool = False,
+    fgm_min_clust_sizes_abs: Sequence[int] = FGM_MIN_CLUST_SIZES_ABS,
 ) -> pd.DataFrame:
     """
     Extract and save FGMs.
@@ -362,6 +368,7 @@ def extract_and_save_fgms(
         extra_noise_genes=extra_noise_genes,
         random_state=random_state,
         run_signal_attenuation=run_signal_attenuation,
+        fgm_min_clust_sizes_abs=fgm_min_clust_sizes_abs,
     )
 
     attenuation_path = os.path.join(

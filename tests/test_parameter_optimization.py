@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 from sklearn.metrics import matthews_corrcoef
 
+import scnestedwgcna.clustering as cl
 import scnestedwgcna.parameter_optimization as po
 from scnestedwgcna.parameter_optimization import (
     build_knowledge_graph,
@@ -514,6 +515,9 @@ def test_fgm_sweep_parity_with_attenuated_candidate_and_raw_kme(monkeypatch, noi
     ings = list(df.columns[:75])
     monkeypatch.setattr(po, "select_attenuation_params", lambda *a, **k: [
         {"corr_thr": 0.9, "ings": ings, "n_ings": 75, "ings_fraction": 75 / 90, "stability": 1.0}])
+    tested_labels, real_kme = [], cl.kme_noise
+    monkeypatch.setattr(cl, "kme_noise", lambda expr, labels, **kw: tested_labels.append(
+        np.array(labels)) or real_kme(expr, labels, **kw))
     sub, grids = _run_fgm(monkeypatch, df, net, noise_method, 8, 1.5, run_signal_attenuation=True,
                           attenuation_k=0.0, kme_min=0.8)
     att = sub.attrs["attenuation"]
@@ -523,7 +527,7 @@ def test_fgm_sweep_parity_with_attenuated_candidate_and_raw_kme(monkeypatch, noi
     score = compute_knowledge_score(attenuated, labels, gene_network=net)
     assert grids[1][2] == pytest.approx(score) and att["knowledge_score"] == pytest.approx(score)
     if noise_method == "kme":
-        fine = _ints(sub.module)
+        fine = tested_labels[-1]  # output call: the soft fine labels, before the noise calls
         removed = sub.kme.notna().to_numpy() & (labels == -1)
         assert removed.any()
         # kME on raw expression is what the output reports, and differs from kME on the attenuated one
@@ -582,3 +586,41 @@ def test_fgm_optimizer_rejects_raw_expr_with_other_columns(block_df, block_pathw
     with pytest.raises(ValueError, match="raw_expr_df"):
         optimize_fgm_clustering_params(block_df, UMAP, [5], gene_pathway_dict=block_pathways,
                                        raw_expr_df=change(block_df))
+
+
+# ------------------------------------------- FGM size candidates (fractions + absolute sizes)
+FRACS = [0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10]
+
+
+def test_fgm_size_candidates_union_of_abs_and_fractional_sizes():
+    assert po._fgm_size_candidates(FRACS, 1338, (5, 10, 20)) == [5, 10, 20, 40, 54, 67, 80, 94, 107, 120, 134]
+
+
+def test_fgm_size_candidates_small_cgm_only_adds_sizes_up_to_largest_fraction():
+    # 90 genes: fractional sizes 3..9 (floor 2); 10 and 20 exceed 9 and are dropped
+    assert po._fgm_size_candidates(FRACS, 90, (5, 10, 20)) == [3, 4, 5, 6, 7, 8, 9]
+
+
+def test_fgm_size_candidates_edge_cases():
+    assert po._fgm_size_candidates(FRACS, 1338, ()) == po._sizes_from_fracs(FRACS, 1338, 2)
+    assert po._fgm_size_candidates([], 1338, (5, 10, 20)) == []
+    assert po._fgm_size_candidates([0.1], 100, (10, 10, 5, 1)) == [5, 10]  # duplicates collapse, sizes < 2 ignored
+    out = po._fgm_size_candidates(FRACS, 500, (20, 5))
+    assert out == sorted(set(out))
+
+
+@pytest.mark.parametrize("abs_sizes,expected", [((3, 5, 10), [3, 4, 5]), ((), [4, 5])])
+def test_get_fgms_sweep_receives_combined_size_list(monkeypatch, block_df, abs_sizes, expected):
+    # fractions give sizes 4 and 5; abs sizes are added only up to 5 (10 is dropped); () = fractions only
+    seen = []
+
+    def spy(expr, **kw):
+        seen.append(kw["min_clust_size_lst"])
+        return {"min_clust_size": 4, "min_samples": 2, "merge_size_multiplier": 1.5,
+                "n_neighbors": 10, "n_components": 4, "min_dist": 0.05}, 0.1
+
+    monkeypatch.setattr(po, "optimize_fgm_clustering_params", spy)
+    n = block_df.shape[1]
+    get_fgms_from_cgm(block_df, UMAP, "m", True, min_clust_frac_lst=[4 / n, 5 / n], min_samples_lst=[2],
+                      merge_size_multiplier_lst=[1.5], hdbscan_n_jobs=1, min_clust_sizes_abs=abs_sizes)
+    assert seen == [expected]

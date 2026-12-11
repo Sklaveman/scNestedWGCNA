@@ -11,7 +11,9 @@ __pycache__/
 .DS_Store
 bioconda_prep_plan.md
 docs/scNestedWGCNA_optimization_params.txt
+docs/attenuation_planted_test_plan.md
 CLAUDE.md
+CLAUDE.md.bak
 AGENTS.md
 dist/
 build/

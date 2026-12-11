@@ -22,7 +22,7 @@ from scnestedwgcna.clustering import (
 )
 from scnestedwgcna.dominant_signal_attenuation import _ings_correlations, _ings_from_correlations
 from itertools import combinations
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import optuna
 
@@ -322,6 +322,14 @@ def optimize_umap_params(
 
 def _sizes_from_fracs(fracs: List[float], n_genes: int, floor: int) -> List[int]:
     return sorted({max(floor, round(frac * n_genes)) for frac in fracs})
+
+
+def _fgm_size_candidates(fracs: List[float], n_genes: int, abs_sizes: Sequence[int]) -> List[int]:
+    """FGM sweep sizes: the fractional ones (floor 2) plus each absolute size in 2..largest fractional size,
+    so small CGMs get no sizes larger than the fractions would give."""
+    sizes = _sizes_from_fracs(fracs, n_genes, 2)
+    top = max(sizes, default=0)
+    return sorted(set(sizes) | {s for s in abs_sizes if 2 <= s <= top})
 
 
 def _check_knowledge_args(gene_network: Optional[pd.DataFrame], gene_pathway_dict: Optional[Dict[str, Set[str]]]) -> None:

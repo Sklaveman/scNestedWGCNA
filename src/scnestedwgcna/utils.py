@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from typing import Iterable, Iterator, List, Optional, Type, Union
 
 
+FGM_MIN_CLUST_SIZES_ABS = (5, 10, 20)  # absolute FGM min_cluster_size candidates added to the fraction sweep
 NOISE_MODULE = "module_-1"  # the one noise module: CGM, kME and core-erosion noise all end here
 
 

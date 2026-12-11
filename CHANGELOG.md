@@ -1,6 +1,16 @@
 # Changelog
 
 ## 0.1.0 (unreleased)
+- **Behaviour change:** the FGM `min_cluster_size` sweep now also tries the absolute sizes 5, 10 and 20 (new
+  `--fgm-min-clust-sizes`; library argument `fgm_min_clust_sizes_abs` / `min_clust_sizes_abs`; give no values to use the
+  fractions alone). Only sizes up to the largest fractional size are added, so small CGMs are unaffected. In tests on the
+  multisim CGMs the optimizer preferred 5-10 genes regardless of CGM size, and the default 3-10% fractions were too coarse for
+  CGMs of about 1000 genes or more; the sweep gains sizes only for CGMs of about 110 genes or more (always above about
+  175), so smaller CGMs are unchanged; where it changes, selected parameters and FGMs can differ, and the sweep has about
+  40% more settings for large CGMs. Sizes below 5 were not tested.
+- **Behaviour change:** with `noise_method="kme"` the kME noise calls now also apply to the fine FGMs: failing
+  genes are `module_-1` in `module` / `module_core` (and the fine GMTs), and the fine core is eroded after the
+  calls. `fine_module` in `{prefix}_fgm_kme.csv` no longer records which fine FGM a noise gene was tested against.
 - **Behaviour change:** `knowledge_score` is now the Matthews correlation coefficient between "gene pair is
   co-clustered" and "gene pair is known" (range -1 to 1). A clustering that groups no gene pair or every pair
   scores -1.0; otherwise the score is 0.0 if no pair or every pair is known. The odds ratio was removed, there is no

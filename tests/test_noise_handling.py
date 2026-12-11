@@ -265,7 +265,7 @@ def test_assemble_keeps_small_fine_module_genes_in_merged_labels():
     assert out.kme.notna().all()
 
 
-def test_assemble_sets_flagged_genes_to_noise_in_merged_labels_only(monkeypatch):
+def test_assemble_sets_flagged_genes_to_noise_without_mutating_fine_input(monkeypatch):
     df, fine = _large_plus_small()
     flagged = np.zeros(38, bool)
     flagged[[0, 31]] = True
@@ -277,7 +277,7 @@ def test_assemble_sets_flagged_genes_to_noise_in_merged_labels_only(monkeypatch)
     assert out.merged_module.iloc[[0, 31]].tolist() == ["module_-1", "module_-1"]
     assert (out.merged_module_core.iloc[[0, 31]] == "module_-1").all()
     assert (out.merged_module.drop(df.columns[[0, 31]]) == "p_0").all()
-    np.testing.assert_array_equal(fine, fine_before)   # fine labels never modified
+    np.testing.assert_array_equal(fine, fine_before)   # the caller applies the calls to fine
 
 
 def _stub_shortlist(monkeypatch, normalized=None):
@@ -450,7 +450,7 @@ def test_fallback_dataframe_columns_match_real_output_and_concat_stays_aligned(m
     assert both.kme.iloc[40:].isna().all()
 
 
-def test_get_fgms_hdbscan_fine_labels_are_native_and_kme_fine_labels_have_no_noise(monkeypatch, block_df):
+def test_get_fgms_hdbscan_fine_labels_are_native_and_kme_noise_matches_merged(monkeypatch, block_df):
     _stub_shortlist(monkeypatch)
     seen = []
     real = cl.get_clust
@@ -464,9 +464,40 @@ def test_get_fgms_hdbscan_fine_labels_are_native_and_kme_fine_labels_have_no_noi
     assert (hdb_df.module[native != -1].to_numpy() == np.array([f"p_{l}" for l in native[native != -1]])).all()
     assert hdb_df.kme.isna().all() and hdb_df.kme_qval.isna().all()
     assert hdb_df.merged_module.str.fullmatch(r"p_\d+|module_-1").all()
-    # kme: soft fine labels never noise, kME statistics present
-    assert not (kme_df.module == "module_-1").any()
+    # kme: soft labels, so every gene is tested and noise is the same in fine and merged
+    np.testing.assert_array_equal(kme_df.module == "module_-1", kme_df.merged_module == "module_-1")
     assert kme_df.kme.notna().any()
+
+
+def test_get_fgms_kme_calls_set_fine_noise_before_core_erosion(monkeypatch, block_df):
+    flagged = np.zeros(block_df.shape[1], bool)
+    flagged[[0, 1, 2, 3, 31, 60]] = True
+    soft, fits, eroded = [], [], []
+
+    def stub(expr_df, labels, tested=None, fdr=None, min_kme=None):
+        soft.append(np.asarray(labels).copy())
+        return pd.DataFrame({"module": labels, "kme": 0.5, "pval": 0.1, "qval": 0.2,
+                             "is_noise": flagged}, index=expr_df.columns)
+
+    real = cl.get_clust
+    monkeypatch.setattr(cl, "get_clust", lambda *a, **k: fits.append(real(*a, **k)) or fits[-1])
+    monkeypatch.setattr(cl, "kme_noise", stub)
+    monkeypatch.setattr(cl, "errode_clusters",
+                        lambda labels, d: eroded.append(np.array(labels)) or errode_clusters(labels, d))
+    df, _, _ = get_fgms_from_cgm(block_df, UMAP, "p", False, hdbscan_n_jobs=1,
+                                 return_raw_embedding=False)
+    fine, dissim = soft[0], fits[0][0]
+    assert (fine != -1).all()                         # precondition: only the stub makes noise
+    post = np.where(flagged, -1, fine)
+    for col in ("module", "merged_module", "module_core"):
+        assert (df[col][flagged] == "module_-1").all()
+    for col in ("module", "merged_module"):
+        np.testing.assert_array_equal(df[col] == "module_-1", flagged)
+    assert df.module.tolist() == ut._prefix("p", post)
+    # erosion never sees the pre-noise labels (eroding then masking can give the same core here)
+    assert any(np.array_equal(e, post) for e in eroded)
+    assert not any(np.array_equal(e, fine) for e in eroded)
+    assert df.module_core.tolist() == ut._prefix("p", errode_clusters(post, dissim))
 
 
 def test_get_fgms_kme_permissive_thresholds_leave_no_merged_noise(monkeypatch, block_df):

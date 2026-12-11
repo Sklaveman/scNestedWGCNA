@@ -4,9 +4,9 @@ import numpy as np
 import pandas as pd
 import hdbscan
 import umap
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from scnestedwgcna.utils import _prefix
+from scnestedwgcna.utils import FGM_MIN_CLUST_SIZES_ABS, NOISE_MODULE, _prefix
 from scnestedwgcna.graph import get_adjacency, symmetrize, errode_clusters
 from scnestedwgcna.noise import kme_noise
 from scnestedwgcna.dominant_signal_attenuation import attenuate_dominant_signal
@@ -337,8 +337,8 @@ def _assemble_merged_labels(
 ) -> pd.DataFrame:
     """
     Merged-FGM label assembly: integer merged labels -> kME noise calls with
-    `noise_method="kme"` (merged labels only; `fine_int` only defines each
-    gene's eigengene and is never modified) -> core erosion on INTEGER labels ->
+    `noise_method="kme"` (`fine_int` only defines each gene's eigengene and is
+    not modified here; the caller applies the calls to the fine labels) -> core erosion on INTEGER labels ->
     prefixing. With `noise_method="hdbscan"` the merged labels are used as they
     are (their native `-1` is the noise). Returns `merged_module`,
     `merged_module_core`, `kme`, `kme_qval` indexed by `module_expr_df.columns`
@@ -395,6 +395,7 @@ def _select_attenuation(
     noise_method: str = "kme",
     kme_fdr: float = 0.05,
     kme_min: float = 0.3,
+    min_clust_sizes_abs: Sequence[int] = FGM_MIN_CLUST_SIZES_ABS,
 ) -> Tuple[pd.DataFrame, Dict, Dict]:
     """
     Tier 1 / Tier 2 dominant-signal attenuation choice of `get_fgms_from_cgm()` (same arguments).
@@ -405,7 +406,7 @@ def _select_attenuation(
     """
     # lazy: parameter_optimization imports this module; resolved at call time
     from scnestedwgcna.parameter_optimization import (
-        _sizes_from_fracs,
+        _fgm_size_candidates,
         optimize_fgm_clustering_params,
         select_attenuation_params,
     )
@@ -464,7 +465,7 @@ def _select_attenuation(
         if merge_size_multiplier_lst is None:
             merge_size_multiplier_lst = [1.5, 2.0, 2.5, 3.0]
 
-        min_clust_size_lst = _sizes_from_fracs(min_clust_frac_lst, n_genes_in_cgm, 2)
+        min_clust_size_lst = _fgm_size_candidates(min_clust_frac_lst, n_genes_in_cgm, min_clust_sizes_abs)
 
         # attenuation_k first, so ties (strict >) fall back to the default k
         k_lst = [attenuation_k] + [k for k in attenuation_k_lst if k != attenuation_k] if tune_attenuation_k else [attenuation_k]
@@ -574,6 +575,7 @@ def get_fgms_from_cgm(
     input_is_log: bool = False,
     random_state: int = 42,
     run_signal_attenuation: bool = False,
+    min_clust_sizes_abs: Sequence[int] = FGM_MIN_CLUST_SIZES_ABS,
 ) -> Tuple[pd.DataFrame, Optional[np.ndarray], np.ndarray]:
     """
     Variant B FGM extraction for one CGM. Returns `(submodules_df, embedding_raw,
@@ -587,7 +589,8 @@ def get_fgms_from_cgm(
         native `-1` is `module_-1`; no kME.
       * `"kme"` (default): soft assignments (argmax membership vector) for the
         fine and the merged cut, so neither has native noise; the kME test
-        (`kme_fdr`, `kme_min`) then sets `module_-1` in the MERGED labels only.
+        (`kme_fdr`, `kme_min`) then sets `module_-1` in both the fine and the
+        merged labels.
     Labels are `{parent_module_name}_{label}`; noise is `NOISE_MODULE`. The chosen attenuation settings are in
     `submodules_df.attrs["attenuation"]` (`corr_thr`, `k`, `n_ings`,
     `knowledge_score`; NaN where not applicable, all NaN on the raw fallback).
@@ -613,7 +616,9 @@ def get_fgms_from_cgm(
         `attenuation_k_lst` with `tune_attenuation_k=True`; `attenuation_k` first, ties keep the
         earlier candidate, strict `>`) is scored by the `knowledge_score` of
         `optimize_fgm_clustering_params()`, which searches `min_clust_size` as
-        fractions of the CGM's gene count (`min_clust_frac_lst`),
+        fractions of the CGM's gene count (`min_clust_frac_lst`) plus the absolute
+        sizes in `min_clust_sizes_abs` (only those up to the largest fractional
+        size; an empty sequence gives the fractions alone),
         `min_samples_lst` and `merge_size_multiplier_lst`; the winner's
         parameters (UMAP included) are used. The unattenuated matrix comes first
         (ties keep it); if it wins, `corr_thr` / `k` are NaN and `n_ings` 0.
@@ -627,10 +632,10 @@ def get_fgms_from_cgm(
     `_union_of_fine` sends each fine FGM as a whole to the coarse cluster most
     of its genes fall into, so every merged FGM is a union of fine FGMs and
     there are never more merged than fine FGMs.
-    The kME noise calls (see `kme_noise()`) apply to the merged
-    labels only, never to the fine columns. Noise genes are labelled
-    `NOISE_MODULE` (`module_-1`), the same for every CGM; the fine `module` keeps
-    their origin. The same label marks the non-core genes of `module_core` /
+    The kME noise calls (see `kme_noise()`) are computed against the fine
+    eigengenes before any gene is removed, and apply to the fine and the merged
+    labels alike; both cores are eroded afterwards. Noise genes are labelled
+    `NOISE_MODULE` (`module_-1`), the same for every CGM. The same label marks the non-core genes of `module_core` /
     `merged_module_core`.
     """
 
@@ -651,6 +656,7 @@ def get_fgms_from_cgm(
         merge_size_multiplier, method, core, hdbscan_n_jobs, attenuation_k,
         tune_attenuation_k, attenuation_k_lst, attenuation_corr_thr_lst, input_is_log, random_state,
         run_signal_attenuation, noise_method=noise_method, kme_fdr=kme_fdr, kme_min=kme_min,
+        min_clust_sizes_abs=min_clust_sizes_abs,
     )
     min_clust_size, min_samples = final["min_clust_size"], final["min_samples"]
     merge_size_multiplier = final["merge_size_multiplier"]
@@ -684,16 +690,6 @@ def get_fgms_from_cgm(
         )
 
     subclusters = clusterer.labels_ if noise_method == "hdbscan" else _soft_labels(clusterer)
-    core_subclusters = errode_clusters(subclusters, dissim)
-
-    print("Clustering done.\n")
-
-    submodules_df = pd.DataFrame(
-        {"module": subclusters, "module_core": core_subclusters},
-        index=attenuated_module.columns,
-    )
-    submodules_df.module = _prefix(parent_module_name, submodules_df.module)
-    submodules_df.module_core = _prefix(parent_module_name, submodules_df.module_core)
 
     coarse_min_cluster_size = max(
         min_clust_size + 1, round(min_clust_size * merge_size_multiplier)
@@ -711,6 +707,22 @@ def get_fgms_from_cgm(
         noise_method=noise_method,
         kme_fdr=kme_fdr,
         kme_min=kme_min,
+    )
+
+    fine_labels = subclusters.copy()
+    if noise_method == "kme":
+        # kME calls: tested genes (they had a merged module) that are noise afterwards
+        fine_labels[(merged_int != -1) & (merged_df.merged_module == NOISE_MODULE).to_numpy()] = -1
+    core_subclusters = errode_clusters(fine_labels, dissim)  # after the noise calls
+
+    print("Clustering done.\n")
+
+    submodules_df = pd.DataFrame(
+        {
+            "module": _prefix(parent_module_name, fine_labels),
+            "module_core": _prefix(parent_module_name, core_subclusters),
+        },
+        index=attenuated_module.columns,
     )
     submodules_df = pd.concat([submodules_df, merged_df], axis=1)
     submodules_df.attrs["attenuation"] = attenuation_settings  # after concat, which may drop attrs

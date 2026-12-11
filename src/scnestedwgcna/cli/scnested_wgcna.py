@@ -10,6 +10,7 @@ from scnestedwgcna.utils import (
     load_and_filter_data,
     load_gene_network,
     frac_range,
+    FGM_MIN_CLUST_SIZES_ABS,
 )
 from scnestedwgcna.noise import topk_coexpression_filter
 from scnestedwgcna.parameter_optimization import get_umap_params, get_cgm_params
@@ -170,6 +171,14 @@ def parse_arguments() -> argparse.Namespace:
         help="FGM min_cluster_size search step, as a fraction of the CGM's own gene count",
     )
     parser.add_argument(
+        "--fgm-min-clust-sizes",
+        type=int,
+        nargs="*",
+        default=list(FGM_MIN_CLUST_SIZES_ABS),
+        help="Absolute FGM min_cluster_size values added to the fraction sweep (only those up to the largest "
+        "fractional size are used, so small CGMs get none that are too large). Give no values to use the fractions only.",
+    )
+    parser.add_argument(
         "--fgm-merge-multiplier-start",
         type=float,
         default=1.5,
@@ -232,7 +241,7 @@ def parse_arguments() -> argparse.Namespace:
             "FGM-stage noise method (the `noise_method` of extract_all_fgms). "
             "kme: soft assignments for the fine and merged FGMs, then kME of "
             "raw expression against each gene's own fine-FGM eigengene (exact "
-            "null + floor) on the MERGED labels only. hdbscan: hard HDBSCAN "
+            "null + floor); failing genes become module_-1 in both. hdbscan: hard HDBSCAN "
             "labels for the fine and merged FGMs, native -1 = module_-1, no kME."
         ),
     )
@@ -310,6 +319,8 @@ def validate_args(args: argparse.Namespace) -> None:
     knowledge_score optimizations have a gene network."""
     if not 0 <= args.random_seed < 2**32:
         raise ValueError("--random-seed must be between 0 and 2**32 - 1")
+    if any(s < 2 for s in args.fgm_min_clust_sizes):
+        raise ValueError("--fgm-min-clust-sizes values must be >= 2")
     if args.attenuation_k < 0 or any(k < 0 for k in args.attenuation_k_grid):
         raise ValueError("--attenuation-k and --attenuation-k-grid values must be >= 0")
     if not args.attenuation_k_grid or not args.attenuation_corr_thr_grid:
@@ -335,6 +346,7 @@ def _print_run_config(args: argparse.Namespace, cgm_min_clust_frac_lst: List[flo
     print(f"FGM optimization: {'ON' if args.optimize_fgm else 'OFF'}")
     print(f"CGM min_clust_size fractions: {cgm_min_clust_frac_lst}")
     print(f"FGM min_clust_size fractions: {fgm_min_clust_frac_lst}")
+    print(f"FGM min_clust_size absolute sizes: {args.fgm_min_clust_sizes}")
     print(f"FGM merge_size multipliers: {merge_size_multiplier_lst}")
     print(f"CGM noise filter: {args.cgm_noise_filter}")
     print(f"Random seed: {args.random_seed}")
@@ -490,6 +502,7 @@ def main() -> None:
             extra_noise_genes=all_genes.difference(expr_df.columns).to_list(),
             random_state=args.random_seed,
             run_signal_attenuation=args.signal_attenuation,
+            fgm_min_clust_sizes_abs=args.fgm_min_clust_sizes,
             attenuation_kwargs={
                 "attenuation_k": args.attenuation_k,
                 "tune_attenuation_k": args.tune_attenuation_k,

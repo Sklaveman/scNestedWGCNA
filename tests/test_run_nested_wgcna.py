@@ -474,6 +474,25 @@ def test_cli_defaults(monkeypatch):
         assert not hasattr(a, removed)
 
 
+def test_cli_fgm_min_clust_sizes_default_empty_and_explicit(monkeypatch):
+    assert _parse(monkeypatch).fgm_min_clust_sizes == [5, 10, 20]
+    assert _parse(monkeypatch, ["--fgm-min-clust-sizes"]).fgm_min_clust_sizes == []  # fractions only
+    assert _parse(monkeypatch, ["--fgm-min-clust-sizes", "3", "7"]).fgm_min_clust_sizes == [3, 7]
+
+
+def test_validate_args_rejects_fgm_min_clust_size_below_two():
+    with pytest.raises(ValueError, match="--fgm-min-clust-sizes values must be >= 2"):
+        rn.validate_args(argparse.Namespace(**{**ATTENUATION_NS, "fgm_min_clust_sizes": [5, 1]}))
+
+
+def test_extract_all_forwards_fgm_min_clust_sizes_abs(monkeypatch, cgm_setup):
+    expr, cgm = cgm_setup
+    calls = []
+    monkeypatch.setattr(pl, "get_fgms_from_cgm", _fake_get_fgms(calls))
+    _run_extract(expr, cgm, fgm_min_clust_sizes_abs=[4, 9])
+    assert calls and all(c["kw"]["min_clust_sizes_abs"] == [4, 9] for c in calls)
+
+
 @pytest.mark.parametrize("flag", ["--min-noise-ratio", "--max-dominant-ratio",
                                   "--fgm-min-noise-ratio", "--fgm-max-dominant-ratio"])
 def test_cli_removed_penalty_flags_are_rejected(monkeypatch, flag):
@@ -525,7 +544,7 @@ def test_cli_rejects_old_pathway_enrichment_flag(monkeypatch):
 
 ATTENUATION_NS = dict(attenuation_k=2.0, tune_attenuation_k=False, attenuation_k_grid=[0.0, 1.0, 2.0], attenuation_corr_thr_grid=[0.9],
                optimize_fgm=True, optimize_cgm=True, gene_network_file="grn.csv", random_seed=42,
-               signal_attenuation=True)
+               signal_attenuation=True, fgm_min_clust_sizes=[5, 10, 20])
 
 
 @pytest.mark.parametrize("over", [{"optimize_cgm": True, "optimize_fgm": False},
@@ -599,10 +618,11 @@ def test_main_wiring_with_stubbed_stages(monkeypatch, tmp_path, cgm_filter):
     monkeypatch.setattr(rn, "extract_and_save_fgms",
                         lambda *a, **k: seen.update(out_dir=a[7], names=a[8], n_jobs=k["n_jobs"], merge=a[4], fgm_fracs=a[3],
                                               noise_kw=k["fgm_noise_kwargs"], noise_method=k["noise_method"],
-                                              diag=k["diagnostics_path"], cgm_norm=k["run_signal_attenuation"]))
+                                              diag=k["diagnostics_path"], cgm_norm=k["run_signal_attenuation"],
+                                              abs_sizes=k["fgm_min_clust_sizes_abs"]))
     monkeypatch.setattr(sys, "argv", ["prog", "--input-file", "in.csv", "--gene-network-file", str(tmp_path / "grn.csv"),
                                       "--data-dir", str(data_dir), "--output-dir", str(tmp_path / "out"),
-                                      "--output-prefix", "pfx", "--n-jobs", "3",
+                                      "--output-prefix", "pfx", "--n-jobs", "3", "--fgm-min-clust-sizes", "4", "8",
                                       "--cgm-noise-filter", cgm_filter])
     rn.main()
     assert seen["umap_shape"] == (2, 2)  # all-zero gene 'z' dropped before any stage
@@ -613,6 +633,7 @@ def test_main_wiring_with_stubbed_stages(monkeypatch, tmp_path, cgm_filter):
     assert seen["n_jobs"] == 3
     assert seen["merge"] == [1.5, 2.0, 2.5, 3.0]
     assert seen["fgm_fracs"] == [0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1]
+    assert seen["abs_sizes"] == [4, 8]  # --fgm-min-clust-sizes reaches extract_and_save_fgms
     assert seen["cgm_norm"] is False
     assert seen["cgm_noise_filter"] == cgm_filter
     assert seen["cgm_noise"] == cgm_filter  # the CGM sweep gets the same noise setting as the fit
